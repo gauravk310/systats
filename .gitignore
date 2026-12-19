@@ -1,0 +1,17 @@
+# Rust build artifacts
+/target/
+*.pdb
+
+# Local config / logs
+*.log
+config.json
+
+# OS / editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
