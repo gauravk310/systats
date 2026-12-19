@@ -68,6 +68,7 @@ pub struct SysStatsApp {
     next_refresh: Instant,
     keep_top: Arc<AtomicBool>,
     stop_guard: Arc<AtomicBool>,
+    logo_tex: egui::TextureHandle,
 }
 
 impl SysStatsApp {
@@ -112,6 +113,14 @@ impl SysStatsApp {
         let stop_guard = Arc::new(AtomicBool::new(false));
         spawn_topmost_guard(DOCK_TITLE, Arc::clone(&keep_top), Arc::clone(&stop_guard));
 
+        let logo_img = egui::ColorImage::from_rgba_unmultiplied(
+            [crate::ICON_SIZE as usize, crate::ICON_SIZE as usize],
+            crate::ICON_RGBA,
+        );
+        let logo_tex =
+            cc.egui_ctx
+                .load_texture("systats_logo", logo_img, egui::TextureOptions::LINEAR);
+
         let app = Self {
             collector,
             config,
@@ -121,6 +130,7 @@ impl SysStatsApp {
             next_refresh: Instant::now() + Duration::from_millis(250),
             keep_top,
             stop_guard,
+            logo_tex,
         };
         app
     }
@@ -283,6 +293,11 @@ impl eframe::App for SysStatsApp {
                     .show(ui, |ui| {
                         // Header row.
                         ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Image::new(&self.logo_tex)
+                                    .fit_to_exact_size(Vec2::splat(36.0)),
+                            );
+                            ui.add_space(6.0);
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.label(
