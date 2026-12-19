@@ -69,6 +69,7 @@ pub struct SysStatsApp {
     keep_top: Arc<AtomicBool>,
     stop_guard: Arc<AtomicBool>,
     logo_tex: egui::TextureHandle,
+    quit_requested: bool,
 }
 
 impl SysStatsApp {
@@ -131,6 +132,7 @@ impl SysStatsApp {
             keep_top,
             stop_guard,
             logo_tex,
+            quit_requested: false,
         };
         app
     }
@@ -202,6 +204,15 @@ impl eframe::App for SysStatsApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Closing Settings hides it while keeping the live stats overlay running.
+        // Only right-click "Quit SysStats" (or closing when the bar is hidden) exits.
+        let close_req = ctx.input(|i| i.viewport().close_requested());
+        if close_req && self.config.show_floating && !self.quit_requested {
+            self.config.save();
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(false));
+        }
+
         // Drain user actions initiated from the floating dock window.
         let actions = {
             let Ok(mut shared) = self.shared.lock() else {
@@ -247,6 +258,7 @@ impl eframe::App for SysStatsApp {
             }
         }
         if actions.quit {
+            self.quit_requested = true;
             self.config.save();
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
             return;
@@ -661,8 +673,8 @@ impl eframe::App for SysStatsApp {
                         ui.add_space(12.0);
                         ui.vertical_centered(|ui| {
                             let hint = match self.config.view_mode {
-                                ViewMode::Floating => "Drag the floating bar anywhere  •  Double-click it to open settings  •  Right-click for quick menu",
-                                ViewMode::DeskDock => "Docked on bottom-left of taskbar  •  Double-click to open settings  •  Right-click for quick menu",
+                                ViewMode::Floating => "Drag anywhere • Double-click for settings • Closing hides Settings (Right-click → Quit to exit)",
+                                ViewMode::DeskDock => "Double-click for settings • Closing hides Settings (Right-click → Quit to exit)",
                             };
                             ui.label(
                                 RichText::new(hint)
