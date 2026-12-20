@@ -29,6 +29,9 @@ const SHADOW_PAD_X: f32 = 14.0;
 const SHADOW_PAD_TOP: f32 = 10.0;
 const SHADOW_PAD_BOTTOM: f32 = 16.0;
 const DOCK_TITLE: &str = "SysStats Bar";
+const POPUP_TITLE: &str = "SysStats Usage";
+const HOVER_POPUP_WIDTH: f32 = 228.0;
+const HOVER_SHADOW_PAD: f32 = 10.0;
 
 const BOLD_FONT: &str = "systats-bold";
 
@@ -57,6 +60,12 @@ struct SharedState {
     reset_pos_requested: bool,
     dock_was_open: bool,
     win_chrome_stripped: bool,
+    hovered_stat: Option<StatKind>,
+    hovered_anchor_x: f32,
+    hover_popup_was_open: bool,
+    hover_chrome_stripped: bool,
+    hover_popup_last_size: Vec2,
+    hover_popup_last_pos: Option<[f32; 2]>,
 }
 
 pub struct SysStatsApp {
@@ -65,7 +74,9 @@ pub struct SysStatsApp {
     snapshot: StatsSnapshot,
     shared: Arc<Mutex<SharedState>>,
     dock_id: ViewportId,
+    hover_popup_id: ViewportId,
     next_refresh: Instant,
+    last_breakdown_kind: Option<StatKind>,
     keep_top: Arc<AtomicBool>,
     stop_guard: Arc<AtomicBool>,
     logo_tex: egui::TextureHandle,
@@ -89,7 +100,7 @@ impl SysStatsApp {
         }
 
         let mut collector = StatsCollector::new();
-        let snapshot = collector.collect(&config.enabled_stats);
+        let snapshot = collector.collect(&config.enabled_stats, None);
         let initial_size = active_window_size(&config);
         let always_on_top = config.always_on_top;
 
@@ -103,6 +114,12 @@ impl SysStatsApp {
             reset_pos_requested: false,
             dock_was_open: config.show_floating,
             win_chrome_stripped: false,
+            hovered_stat: None,
+            hovered_anchor_x: 0.0,
+            hover_popup_was_open: false,
+            hover_chrome_stripped: false,
+            hover_popup_last_size: Vec2::ZERO,
+            hover_popup_last_pos: None,
         }));
 
         apply_egui_theme(&cc.egui_ctx);
@@ -128,7 +145,9 @@ impl SysStatsApp {
             snapshot,
             shared,
             dock_id: ViewportId::from_hash_of("systats_floating_dock"),
+            hover_popup_id: ViewportId::from_hash_of("systats_hover_popup"),
             next_refresh: Instant::now() + Duration::from_millis(250),
+            last_breakdown_kind: None,
             keep_top,
             stop_guard,
             logo_tex,
@@ -195,6 +214,92 @@ impl SysStatsApp {
             render_floating_dock(ui, class, &shared);
         });
     }
+
+    fn ensure_hover_popup_viewport(&self, ctx: &egui::Context) {
+        let (active_stat, anchor_x, prev_size, prev_pos) = {
+            let Ok(mut shared) = self.shared.lock() else {
+                return;
+            };
+            let active = if self.config.show_floating && self.config.view_mode == ViewMode::DeskDock
+            {
+                shared.hovered_stat
+            } else {
+                None
+            };
+            if active.is_none() {
+                shared.hovered_stat = None;
+                if shared.hover_popup_was_open {
+                    shared.hover_popup_was_open = false;
+                    shared.hover_chrome_stripped = false;
+                    shared.hover_popup_last_size = Vec2::ZERO;
+                    shared.hover_popup_last_pos = None;
+                    ctx.send_viewport_cmd_to(self.hover_popup_id, ViewportCommand::Close);
+                }
+                return;
+            }
+            (
+                active,
+                shared.hovered_anchor_x,
+                shared.hover_popup_last_size,
+                shared.hover_popup_last_pos,
+            )
+        };
+
+        let Some(kind) = active_stat else {
+            return;
+        };
+        let popup_size = hover_popup_size(kind);
+        let dock_size = active_window_size(&self.config);
+        let dock_pos = desk_dock_pos(ctx, dock_size);
+        let screen_left = logical_work_area(ctx).map(|w| w[0]).unwrap_or(0.0);
+        let screen_right = logical_work_area(ctx).map(|w| w[2]).unwrap_or(1920.0);
+        let ideal_x = dock_pos[0] + anchor_x - popup_size.x * 0.5;
+        let x = ideal_x
+            .clamp(
+                screen_left + 4.0,
+                (screen_right - popup_size.x - 4.0).max(screen_left + 4.0),
+            )
+            .round();
+        let y = (dock_pos[1] - popup_size.y + 4.0).max(4.0).round();
+
+        let builder = ViewportBuilder::default()
+            .with_title(POPUP_TITLE)
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_has_shadow(false)
+            .with_resizable(false)
+            .with_taskbar(false)
+            .with_always_on_top()
+            .with_inner_size(popup_size)
+            .with_position(Pos2::new(x, y));
+
+        let size_changed = prev_size != Vec2::ZERO && (prev_size - popup_size).length() > 0.5;
+        let pos_changed = prev_pos
+            .is_some_and(|p| (p[0] - x).abs() > 0.5 || (p[1] - y).abs() > 0.5);
+
+        if let Ok(mut shared) = self.shared.lock() {
+            if !shared.hover_popup_was_open || size_changed {
+                shared.hover_chrome_stripped = false;
+            }
+            shared.hover_popup_was_open = true;
+            shared.hover_popup_last_size = popup_size;
+            shared.hover_popup_last_pos = Some([x, y]);
+        }
+
+        let shared = Arc::clone(&self.shared);
+        ctx.show_viewport_deferred(self.hover_popup_id, builder, move |ui, class| {
+            render_hover_popup(
+                ui,
+                class,
+                &shared,
+                kind,
+                popup_size,
+                [x, y],
+                size_changed,
+                pos_changed,
+            );
+        });
+    }
 }
 
 impl eframe::App for SysStatsApp {
@@ -223,6 +328,9 @@ impl eframe::App for SysStatsApp {
 
         let mut dirty = false;
         if actions.focus_settings {
+            if let Ok(mut shared) = self.shared.lock() {
+                shared.hovered_stat = None;
+            }
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(true));
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
@@ -271,21 +379,43 @@ impl eframe::App for SysStatsApp {
             && (self.config.view_mode == ViewMode::DeskDock || self.config.always_on_top);
         self.keep_top.store(should_pin, Ordering::Relaxed);
 
-        // Poll system metrics at the configured interval.
+        // Poll system metrics at the configured interval (and immediately when hovering a Desk Dock stat).
+        let hovered_kind = if self.config.show_floating && self.config.view_mode == ViewMode::DeskDock {
+            self.shared.lock().ok().and_then(|s| s.hovered_stat)
+        } else {
+            None
+        };
+        let breakdown_kind = hovered_kind.filter(|k| stat_has_breakdown(*k));
+        let hover_switched = breakdown_kind != self.last_breakdown_kind;
         let now = Instant::now();
-        if now >= self.next_refresh {
-            self.snapshot = self.collector.collect(&self.config.enabled_stats);
-            self.next_refresh = now + Duration::from_millis(self.config.refresh_ms);
+        if now >= self.next_refresh || (hover_switched && breakdown_kind.is_some()) {
+            self.last_breakdown_kind = breakdown_kind;
+            self.snapshot = self
+                .collector
+                .collect(&self.config.enabled_stats, breakdown_kind);
+            let interval = if breakdown_kind.is_some()
+                && matches!(breakdown_kind, Some(StatKind::Cpu | StatKind::DiskIo))
+                && self.collector.needs_proc_followup()
+            {
+                Duration::from_millis(260)
+            } else {
+                Duration::from_millis(self.config.refresh_ms)
+            };
+            self.next_refresh = now + interval;
             self.sync_shared();
             ctx.request_repaint_of(self.dock_id);
+            if hovered_kind.is_some() {
+                ctx.request_repaint_of(self.hover_popup_id);
+            }
         }
 
         self.ensure_dock_viewport(ctx);
+        self.ensure_hover_popup_viewport(ctx);
 
         let wait = self
             .next_refresh
             .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(100));
+            .max(Duration::from_millis(80));
         ctx.request_repaint_after(wait);
     }
 
@@ -390,44 +520,103 @@ impl eframe::App for SysStatsApp {
 
                         ui.add_space(16.0);
 
-                        // Theme & custom color controls only apply to the Floating Bar.
-                        if self.config.view_mode == ViewMode::Floating {
-                            section_heading(ui, "Theme", palette);
-                            ui.add_space(8.0);
-                            let avail_w = ui.available_width();
-                            let cols = 3usize;
-                            let gap = 10.0;
-                            let card_w =
-                                ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(120.0);
-                            for row in ThemeId::PRESETS.chunks(cols) {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = gap;
-                                    for &theme_id in row {
-                                        if theme_swatch_card(
-                                            ui,
-                                            theme_id,
-                                            self.config.theme == theme_id,
-                                            card_w,
-                                            palette,
-                                        ) {
-                                            self.config.theme = theme_id;
-                                            changed = true;
+                        // Theme & custom color controls.
+                        match self.config.view_mode {
+                            ViewMode::Floating => {
+                                section_heading(ui, "Theme", palette);
+                                ui.add_space(8.0);
+                                let avail_w = ui.available_width();
+                                let cols = 3usize;
+                                let gap = 10.0;
+                                let card_w =
+                                    ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(120.0);
+                                for row in ThemeId::PRESETS.chunks(cols) {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = gap;
+                                        for &theme_id in row {
+                                            if theme_swatch_card(
+                                                ui,
+                                                theme_id,
+                                                self.config.theme == theme_id,
+                                                card_w,
+                                                palette,
+                                            ) {
+                                                self.config.theme = theme_id;
+                                                changed = true;
+                                            }
                                         }
-                                    }
+                                    });
+                                    ui.add_space(8.0);
+                                }
+
+                                // Custom color editor card.
+                                let (custom_changed, custom_live) = custom_theme_card(
+                                    ui,
+                                    &mut self.config.theme,
+                                    &mut self.config.custom_colors,
+                                    palette,
+                                );
+                                if custom_changed {
+                                    changed = true;
+                                } else if custom_live {
+                                    live_sync_only = true;
+                                }
+
+                                ui.add_space(10.0);
+                            }
+                            ViewMode::DeskDock => {
+                                ui.horizontal(|ui| {
+                                    section_heading(ui, "Usage Popup Theme", palette);
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new("Top 3 apps + Other on click")
+                                                    .font(FontId::proportional(11.5))
+                                                    .color(palette.text_muted),
+                                            );
+                                        },
+                                    );
                                 });
                                 ui.add_space(8.0);
-                            }
+                                let avail_w = ui.available_width();
+                                let cols = 3usize;
+                                let gap = 10.0;
+                                let card_w =
+                                    ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(120.0);
+                                for row in ThemeId::PRESETS.chunks(cols) {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = gap;
+                                        for &theme_id in row {
+                                            if theme_swatch_card(
+                                                ui,
+                                                theme_id,
+                                                self.config.hover_theme == theme_id,
+                                                card_w,
+                                                palette,
+                                            ) {
+                                                self.config.hover_theme = theme_id;
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(8.0);
+                                }
 
-                            // Custom color editor card.
-                            let (custom_changed, custom_live) =
-                                custom_theme_card(ui, &mut self.config, palette);
-                            if custom_changed {
-                                changed = true;
-                            } else if custom_live {
-                                live_sync_only = true;
-                            }
+                                let (custom_changed, custom_live) = custom_theme_card(
+                                    ui,
+                                    &mut self.config.hover_theme,
+                                    &mut self.config.hover_custom_colors,
+                                    palette,
+                                );
+                                if custom_changed {
+                                    changed = true;
+                                } else if custom_live {
+                                    live_sync_only = true;
+                                }
 
-                            ui.add_space(10.0);
+                                ui.add_space(10.0);
+                            }
                         }
 
                         let avail_w = ui.available_width();
@@ -687,12 +876,20 @@ impl eframe::App for SysStatsApp {
 
         if changed {
             if stats_changed {
-                self.snapshot = self.collector.collect(&self.config.enabled_stats);
+                self.snapshot = self
+                    .collector
+                    .collect(&self.config.enabled_stats, self.last_breakdown_kind);
             }
             self.save_and_sync(&ctx);
+            if self.config.view_mode == ViewMode::DeskDock {
+                ctx.request_repaint_of(self.hover_popup_id);
+            }
         } else if live_sync_only {
             self.sync_shared();
             ctx.request_repaint_of(self.dock_id);
+            if self.config.view_mode == ViewMode::DeskDock {
+                ctx.request_repaint_of(self.hover_popup_id);
+            }
         }
     }
 
@@ -826,36 +1023,62 @@ fn render_floating_dock(ui: &mut Ui, _class: ViewportClass, shared: &Arc<Mutex<S
             }
 
             let pointer_pos = ui.input(|i| i.pointer.hover_pos());
-            let hovered_stat = match config.view_mode {
-                ViewMode::Floating => draw_dock(
-                    ui,
-                    body_rect,
-                    &config.enabled_stats,
-                    &snapshot,
-                    palette,
-                    config.highlight_high_load,
-                    Vec2::new(config.tile_width, config.tile_height),
-                    pointer_pos,
-                    1.0,
+            let (hovered_stat, hovered_anchor_x) = match config.view_mode {
+                ViewMode::Floating => (
+                    draw_dock(
+                        ui,
+                        body_rect,
+                        &config.enabled_stats,
+                        &snapshot,
+                        palette,
+                        config.highlight_high_load,
+                        Vec2::new(config.tile_width, config.tile_height),
+                        pointer_pos,
+                        1.0,
+                    ),
+                    0.0,
                 ),
-                ViewMode::DeskDock => draw_desk_dock(
-                    ui,
-                    body_rect,
-                    &config.enabled_stats,
-                    &snapshot,
-                    config.highlight_high_load,
-                    pointer_pos,
-                    1.0,
-                ),
+                ViewMode::DeskDock => {
+                    let hit = draw_desk_dock(
+                        ui,
+                        body_rect,
+                        &config.enabled_stats,
+                        &snapshot,
+                        config.highlight_high_load,
+                        pointer_pos,
+                        1.0,
+                    );
+                    match hit {
+                        Some((kind, cx)) => (Some(kind), cx - body_rect.min.x),
+                        None => (None, 0.0),
+                    }
+                }
             };
 
-            if let Some(kind) = hovered_stat {
+            if config.view_mode == ViewMode::DeskDock {
+                if resp.hovered() {
+                    ctx.set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if resp.clicked() {
+                    if let Ok(mut state) = shared.lock() {
+                        match hovered_stat {
+                            Some(kind) if state.hovered_stat == Some(kind) => {
+                                state.hovered_stat = None;
+                            }
+                            Some(kind) => {
+                                state.hovered_stat = Some(kind);
+                                state.hovered_anchor_x = hovered_anchor_x;
+                            }
+                            None => {
+                                state.hovered_stat = None;
+                            }
+                        }
+                    }
+                    ctx.request_repaint_of(ViewportId::ROOT);
+                }
+            } else if let Some(kind) = hovered_stat {
                 let d = snapshot.get(kind);
                 let unit = d.unit.map(|u| format!(" {u}")).unwrap_or_default();
-                let hint = match config.view_mode {
-                    ViewMode::Floating => "Drag to move • Double-click for settings",
-                    ViewMode::DeskDock => "Double-click for settings • Right-click for menu",
-                };
                 resp.clone().on_hover_ui(|ui| {
                     ui.label(
                         RichText::new(format!("{}: {}{}", kind.title(), d.value, unit))
@@ -864,7 +1087,7 @@ fn render_floating_dock(ui: &mut Ui, _class: ViewportClass, shared: &Arc<Mutex<S
                     ui.label(RichText::new(d.detail).font(FontId::proportional(11.5)));
                     ui.add_space(2.0);
                     ui.label(
-                        RichText::new(hint)
+                        RichText::new("Drag to move • Double-click for settings")
                             .font(FontId::proportional(10.5))
                             .color(palette.text_muted),
                     );
@@ -918,6 +1141,258 @@ fn render_floating_dock(ui: &mut Ui, _class: ViewportClass, shared: &Arc<Mutex<S
                 }
             });
         });
+}
+
+fn stat_has_breakdown(kind: StatKind) -> bool {
+    matches!(
+        kind,
+        StatKind::Cpu | StatKind::Memory | StatKind::DiskIo | StatKind::Disk
+    )
+}
+
+fn breakdown_heading(kind: StatKind) -> &'static str {
+    match kind {
+        StatKind::Disk => "Drives",
+        _ => "Top applications",
+    }
+}
+
+fn hover_card_body_size(kind: StatKind) -> Vec2 {
+    let height = if stat_has_breakdown(kind) {
+        156.0 // Fixed height for header + detail + divider + heading + up to 4 rows (Top 3 + Other)
+    } else {
+        50.0
+    };
+    Vec2::new(HOVER_POPUP_WIDTH, height)
+}
+
+fn hover_popup_size(kind: StatKind) -> Vec2 {
+    let body = hover_card_body_size(kind);
+    Vec2::new(
+        (body.x + HOVER_SHADOW_PAD * 2.0).round(),
+        (body.y + HOVER_SHADOW_PAD * 2.0).round(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_hover_popup(
+    ui: &mut Ui,
+    _class: ViewportClass,
+    shared: &Arc<Mutex<SharedState>>,
+    kind: StatKind,
+    popup_size: Vec2,
+    popup_pos: [f32; 2],
+    size_changed: bool,
+    pos_changed: bool,
+) {
+    let ctx = ui.ctx().clone();
+    let (config, snapshot, strip_chrome) = {
+        let Ok(state) = shared.lock() else {
+            return;
+        };
+        (
+            state.config.clone(),
+            state.snapshot.clone(),
+            !state.hover_chrome_stripped,
+        )
+    };
+
+    if strip_chrome && strip_windows_undecorated_chrome(POPUP_TITLE) {
+        if let Ok(mut state) = shared.lock() {
+            state.hover_chrome_stripped = true;
+        }
+    }
+
+    if size_changed {
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(popup_size));
+    }
+    if pos_changed {
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(
+            popup_pos[0],
+            popup_pos[1],
+        )));
+    }
+
+    let display = snapshot.get(kind);
+    let palette = config.hover_theme.palette_with(config.hover_custom_colors);
+    let body_size = hover_card_body_size(kind);
+
+    CentralPanel::no_frame()
+        .frame(Frame::NONE.fill(Color32::TRANSPARENT))
+        .show(ui, |ui| {
+            let (outer_rect, _) = ui.allocate_exact_size(popup_size, Sense::hover());
+            let card_rect = Rect::from_min_size(
+                Pos2::new(
+                    outer_rect.min.x + HOVER_SHADOW_PAD,
+                    outer_rect.min.y + HOVER_SHADOW_PAD,
+                ),
+                body_size,
+            );
+            let card_resp = ui.interact(
+                card_rect,
+                egui::Id::unique("usage_popup_close_area"),
+                Sense::click(),
+            );
+            if card_resp.clicked() {
+                if let Ok(mut state) = shared.lock() {
+                    state.hovered_stat = None;
+                }
+                ctx.request_repaint_of(ViewportId::ROOT);
+            }
+            draw_hover_card(
+                ui,
+                card_rect,
+                kind,
+                &display,
+                palette,
+                config.highlight_high_load,
+            );
+        });
+}
+
+fn draw_hover_card(
+    ui: &Ui,
+    rect: Rect,
+    kind: StatKind,
+    display: &StatDisplay,
+    palette: ThemePalette,
+    highlight_high_load: bool,
+) {
+    let painter = ui.painter_at(rect.expand(HOVER_SHADOW_PAD));
+    let radius = CornerRadius::same(12);
+    draw_soft_shadow(&painter, rect, radius, palette.dock_shadow, 1.0, 2);
+    painter.rect_filled(rect, radius, palette.dock_bg);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, palette.dock_border),
+        StrokeKind::Inside,
+    );
+
+    let pad_x = 12.0;
+    let left = rect.min.x + pad_x;
+    let right = rect.max.x - pad_x;
+    let accent = desk_stat_accent(kind, highlight_high_load && display.is_high);
+    let val_text = match display.unit {
+        Some(u) => format!("{} {u}", display.value),
+        None => display.value.clone(),
+    };
+
+    // Header row: title left, live value right.
+    let header_y = rect.min.y + 15.0;
+    painter.text(
+        Pos2::new(left, header_y),
+        Align2::LEFT_CENTER,
+        kind.title(),
+        FontId::new(12.2, bold_family()),
+        palette.tile_value,
+    );
+    painter.text(
+        Pos2::new(right, header_y),
+        Align2::RIGHT_CENTER,
+        val_text,
+        FontId::new(12.2, bold_family()),
+        accent,
+    );
+
+    // Detail line.
+    painter.text(
+        Pos2::new(left, rect.min.y + 31.0),
+        Align2::LEFT_CENTER,
+        &display.detail,
+        FontId::proportional(10.5),
+        palette.tile_unit,
+    );
+
+    if !stat_has_breakdown(kind) {
+        return;
+    }
+
+    // Subtle divider + section label.
+    let div_y = rect.min.y + 42.0;
+    painter.line_segment(
+        [Pos2::new(left, div_y), Pos2::new(right, div_y)],
+        Stroke::new(1.0, palette.divider),
+    );
+    painter.text(
+        Pos2::new(left, div_y + 11.0),
+        Align2::LEFT_CENTER,
+        breakdown_heading(kind),
+        FontId::new(9.5, bold_family()),
+        palette.tile_unit,
+    );
+
+    let mut row_y = div_y + 24.0;
+    let content_w = (right - left).max(40.0);
+    if display.breakdown.is_empty() {
+        painter.text(
+            Pos2::new(left, row_y + 2.0),
+            Align2::LEFT_CENTER,
+            "Measuring...",
+            FontId::proportional(10.5),
+            palette.tile_unit,
+        );
+        return;
+    }
+
+    for item in display.breakdown.iter().take(4) {
+        let is_other = item.name == "Other";
+        let name_col = if is_other {
+            palette.tile_unit
+        } else {
+            palette.tile_value
+        };
+        let bar_col = if is_other { palette.tile_unit } else { accent };
+        let truncated = truncate_label(&item.name, 20);
+
+        painter.text(
+            Pos2::new(left, row_y),
+            Align2::LEFT_CENTER,
+            truncated,
+            FontId::new(
+                10.8,
+                if is_other {
+                    FontFamily::Proportional
+                } else {
+                    bold_family()
+                },
+            ),
+            name_col,
+        );
+        painter.text(
+            Pos2::new(right, row_y),
+            Align2::RIGHT_CENTER,
+            &item.value,
+            FontId::proportional(10.6),
+            palette.tile_value,
+        );
+
+        let bar_y = row_y + 9.0;
+        let bar_h = 2.5;
+        let bar_r = CornerRadius::same(2);
+        let bar_bg = Rect::from_min_size(Pos2::new(left, bar_y), Vec2::new(content_w, bar_h));
+        painter.rect_filled(bar_bg, bar_r, palette.divider);
+        let frac = item.fraction.clamp(0.0, 1.0);
+        if frac > 0.005 {
+            let fw = (content_w * frac).max(3.0).min(content_w);
+            painter.rect_filled(
+                Rect::from_min_size(Pos2::new(left, bar_y), Vec2::new(fw, bar_h)),
+                bar_r,
+                bar_col,
+            );
+        }
+        row_y += 21.0;
+    }
+}
+
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
 }
 
 fn split_groups(enabled: &[StatKind]) -> (Vec<StatKind>, Vec<StatKind>) {
@@ -1070,6 +1545,7 @@ fn desk_dock_palette() -> ThemePalette {
 }
 
 /// Shared taskbar-style horizontal Desk Dock strip renderer (transparent, fixed white text).
+/// Returns `(hovered_stat, center_x)` for the item under the pointer.
 fn draw_desk_dock(
     ui: &Ui,
     strip_rect: Rect,
@@ -1078,7 +1554,7 @@ fn draw_desk_dock(
     highlight_high_load: bool,
     pointer_pos: Option<Pos2>,
     scale: f32,
-) -> Option<StatKind> {
+) -> Option<(StatKind, f32)> {
     let palette = desk_dock_palette();
     let painter = ui.painter();
     let ordered = ordered_desk_stats(enabled);
@@ -1116,7 +1592,7 @@ fn draw_desk_dock(
         let is_hover = pointer_pos.is_some_and(|p| item_rect.contains(p));
         let is_high = highlight_high_load && display.is_high;
         if is_hover {
-            hovered = Some(kind);
+            hovered = Some((kind, item_rect.center().x));
             painter.rect_filled(
                 item_rect.expand2(Vec2::new(3.0 * scale, 0.0)),
                 CornerRadius::same(5),
@@ -1430,7 +1906,7 @@ fn draw_preview_banner(ui: &mut Ui, config: &AppConfig, snapshot: &StatsSnapshot
     let body_sz = base_body * scale;
     let banner_h = match config.view_mode {
         ViewMode::Floating => (body_sz.y + 36.0).clamp(112.0, 168.0),
-        ViewMode::DeskDock => 96.0,
+        ViewMode::DeskDock => 236.0,
     };
 
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, banner_h), Sense::hover());
@@ -1504,6 +1980,51 @@ fn draw_preview_banner(ui: &mut Ui, config: &AppConfig, snapshot: &StatsSnapshot
                 pointer_pos,
                 scale,
             );
+
+            // Sample hover breakdown popup right above the Desk Dock strip so theme changes preview live.
+            let sample_kind = StatKind::Cpu;
+            let mut sample_display = snapshot.get(sample_kind);
+            if sample_display.breakdown.is_empty() {
+                sample_display.breakdown = vec![
+                    crate::stats::BreakdownItem {
+                        name: "chrome".into(),
+                        value: "18.4%".into(),
+                        fraction: 0.54,
+                    },
+                    crate::stats::BreakdownItem {
+                        name: "Code".into(),
+                        value: "7.2%".into(),
+                        fraction: 0.21,
+                    },
+                    crate::stats::BreakdownItem {
+                        name: "Discord".into(),
+                        value: "3.1%".into(),
+                        fraction: 0.09,
+                    },
+                    crate::stats::BreakdownItem {
+                        name: "Other".into(),
+                        value: "5.3%".into(),
+                        fraction: 0.16,
+                    },
+                ];
+            }
+            let hover_pal = config.hover_theme.palette_with(config.hover_custom_colors);
+            let card_sz = hover_card_body_size(sample_kind);
+            let card_rect = Rect::from_min_size(
+                Pos2::new(
+                    body_rect.left() + 4.0,
+                    (tb_top - card_sz.y - 6.0).max(rect.top() + 20.0),
+                ),
+                Vec2::new(card_sz.x, card_sz.y.min(tb_top - rect.top() - 24.0).max(80.0)),
+            );
+            draw_hover_card(
+                ui,
+                card_rect,
+                sample_kind,
+                &sample_display,
+                hover_pal,
+                config.highlight_high_load,
+            );
         }
     }
 
@@ -1526,10 +2047,11 @@ fn draw_preview_banner(ui: &mut Ui, config: &AppConfig, snapshot: &StatsSnapshot
 /// Returns `(commit_save, live_repaint_only)`.
 fn custom_theme_card(
     ui: &mut Ui,
-    config: &mut AppConfig,
+    selected_theme: &mut ThemeId,
+    colors: &mut CustomColors,
     palette: ThemePalette,
 ) -> (bool, bool) {
-    let selected = config.theme == ThemeId::Custom;
+    let selected = *selected_theme == ThemeId::Custom;
     let mut commit = false;
     let mut live = false;
     let dragging = ui.input(|i| i.pointer.primary_down());
@@ -1545,7 +2067,7 @@ fn custom_theme_card(
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let custom_pal = config.custom_colors.to_palette();
+                let custom_pal = colors.to_palette();
                 let (swatch_r, swatch_resp) =
                     ui.allocate_exact_size(Vec2::new(44.0, 20.0), Sense::click());
                 if swatch_resp.hovered() {
@@ -1579,7 +2101,7 @@ fn custom_theme_card(
                     .sense(Sense::click()),
                 );
                 if swatch_resp.clicked() || label_resp.clicked() {
-                    config.theme = ThemeId::Custom;
+                    *selected_theme = ThemeId::Custom;
                     commit = true;
                 }
 
@@ -1595,12 +2117,12 @@ fn custom_theme_card(
                     .corner_radius(CornerRadius::same(7))
                     .min_size(Vec2::new(0.0, 22.0));
                     if ui.add(btn).clicked() {
-                        config.custom_colors = if selected {
+                        *colors = if selected {
                             CustomColors::default()
                         } else {
                             CustomColors::from_palette(palette)
                         };
-                        config.theme = ThemeId::Custom;
+                        *selected_theme = ThemeId::Custom;
                         commit = true;
                     }
                 });
@@ -1609,7 +2131,7 @@ fn custom_theme_card(
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 14.0;
-                let c = &mut config.custom_colors;
+                let c = colors;
 
                 let mut bar = Color32::from_rgba_unmultiplied(
                     c.bar_bg[0],
@@ -1626,7 +2148,7 @@ fn custom_theme_card(
                     );
                     if color_edit_button_srgba(ui, &mut bar, Alpha::BlendOrAdditive).changed() {
                         c.bar_bg = [bar.r(), bar.g(), bar.b(), bar.a()];
-                        config.theme = ThemeId::Custom;
+                        *selected_theme = ThemeId::Custom;
                         live = true;
                         commit = !dragging;
                     }
@@ -1647,7 +2169,7 @@ fn custom_theme_card(
                     );
                     if color_edit_button_srgba(ui, &mut tile, Alpha::BlendOrAdditive).changed() {
                         c.tile_bg = [tile.r(), tile.g(), tile.b(), tile.a()];
-                        config.theme = ThemeId::Custom;
+                        *selected_theme = ThemeId::Custom;
                         live = true;
                         commit = !dragging;
                     }
@@ -1661,7 +2183,7 @@ fn custom_theme_card(
                             .color(palette.text_muted),
                     );
                     if color_edit_button_srgb(ui, &mut c.text).changed() {
-                        config.theme = ThemeId::Custom;
+                        *selected_theme = ThemeId::Custom;
                         live = true;
                         commit = !dragging;
                     }
@@ -1675,7 +2197,7 @@ fn custom_theme_card(
                             .color(palette.text_muted),
                     );
                     if color_edit_button_srgb(ui, &mut c.accent).changed() {
-                        config.theme = ThemeId::Custom;
+                        *selected_theme = ThemeId::Custom;
                         live = true;
                         commit = !dragging;
                     }
@@ -2141,6 +2663,7 @@ fn spawn_topmost_guard(title: &'static str, keep_top: Arc<AtomicBool>, stop: Arc
         while !stop.load(Ordering::Relaxed) {
             if keep_top.load(Ordering::Relaxed) {
                 ensure_above_taskbar(title);
+                ensure_popup_no_chrome(POPUP_TITLE);
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -2149,6 +2672,68 @@ fn spawn_topmost_guard(title: &'static str, keep_top: Arc<AtomicBool>, stop: Arc
 
 #[cfg(not(target_os = "windows"))]
 fn spawn_topmost_guard(_title: &'static str, _keep_top: Arc<AtomicBool>, _stop: Arc<AtomicBool>) {}
+
+#[cfg(target_os = "windows")]
+fn ensure_popup_no_chrome(title: &str) {
+    use std::ffi::c_void;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumWindows(
+            cb: unsafe extern "system" fn(*mut c_void, isize) -> i32,
+            lparam: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+        fn GetWindowTextW(hwnd: *mut c_void, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn GetWindowLongW(hwnd: *mut c_void, n_index: i32) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcessId() -> u32;
+    }
+
+    struct Ctx {
+        pid: u32,
+        target: Vec<u16>,
+        hwnd: *mut c_void,
+    }
+
+    unsafe extern "system" fn visit(hwnd: *mut c_void, lparam: isize) -> i32 {
+        let ctx = unsafe { &mut *(lparam as *mut Ctx) };
+        let mut wpid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut wpid) };
+        if wpid != ctx.pid {
+            return 1;
+        }
+        let mut buf = [0u16; 128];
+        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len > 0 && &buf[..len as usize] == ctx.target.as_slice() {
+            ctx.hwnd = hwnd;
+            return 0;
+        }
+        1
+    }
+
+    let target: Vec<u16> = title.encode_utf16().collect();
+    let pid = unsafe { GetCurrentProcessId() };
+    let mut ctx = Ctx {
+        pid,
+        target,
+        hwnd: std::ptr::null_mut(),
+    };
+    unsafe {
+        EnumWindows(visit, &mut ctx as *mut Ctx as isize);
+    }
+    if ctx.hwnd.is_null() {
+        return;
+    }
+    const GWL_STYLE: i32 = -16;
+    const WS_CAPTION_MASK: i32 = 0x00CF_0000;
+    let has_caption = unsafe { (GetWindowLongW(ctx.hwnd, GWL_STYLE) & WS_CAPTION_MASK) != 0 };
+    if has_caption {
+        strip_windows_undecorated_chrome(title);
+    }
+}
 
 /// Only calls SetWindowPos(HWND_TOPMOST) when the overlay is actually hidden, minimized,
 /// or behind the Windows taskbar (`Shell_TrayWnd`), preventing flicker and wasted CPU.
@@ -2164,6 +2749,7 @@ fn ensure_above_taskbar(title: &str) {
         ) -> i32;
         fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
         fn GetWindowTextW(hwnd: *mut c_void, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn GetWindowLongW(hwnd: *mut c_void, n_index: i32) -> i32;
         fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> *mut c_void;
         fn GetWindow(hwnd: *mut c_void, u_cmd: u32) -> *mut c_void;
         fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
@@ -2221,6 +2807,8 @@ fn ensure_above_taskbar(title: &str) {
         return;
     }
 
+    const GWL_STYLE: i32 = -16;
+    const WS_CAPTION_MASK: i32 = 0x00CF_0000; // WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU
     const GW_HWNDPREV: u32 = 3;
     const SW_SHOWNOACTIVATE: i32 = 4;
     const HWND_TOPMOST: isize = -1;
@@ -2228,6 +2816,12 @@ fn ensure_above_taskbar(title: &str) {
     const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_SHOWWINDOW: u32 = 0x0040;
+
+        let has_caption =
+            unsafe { (GetWindowLongW(ctx.hwnd, GWL_STYLE) & WS_CAPTION_MASK) != 0 };
+        if has_caption {
+            strip_windows_undecorated_chrome(title);
+        }
 
     unsafe {
         let mut needs_raise = IsIconic(ctx.hwnd) != 0 || IsWindowVisible(ctx.hwnd) == 0;

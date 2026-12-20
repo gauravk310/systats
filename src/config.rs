@@ -24,6 +24,8 @@ pub enum ViewMode {
 pub struct AppConfig {
     pub theme: ThemeId,
     pub custom_colors: CustomColors,
+    pub hover_theme: ThemeId,
+    pub hover_custom_colors: CustomColors,
     pub view_mode: ViewMode,
     pub enabled_stats: Vec<StatKind>,
     pub always_on_top: bool,
@@ -40,6 +42,13 @@ impl Default for AppConfig {
         Self {
             theme: ThemeId::FrostedLight,
             custom_colors: CustomColors::default(),
+            hover_theme: ThemeId::MidnightDark,
+            hover_custom_colors: CustomColors {
+                bar_bg: [22, 24, 32, 244],
+                tile_bg: [36, 39, 50, 255],
+                text: [238, 240, 248],
+                accent: [82, 214, 152],
+            },
             view_mode: ViewMode::Floating,
             enabled_stats: vec![
                 StatKind::Cpu,

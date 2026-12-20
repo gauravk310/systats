@@ -101,12 +101,20 @@ impl StatKind {
 }
 
 #[derive(Debug, Clone)]
+pub struct BreakdownItem {
+    pub name: String,
+    pub value: String,
+    pub fraction: f32,
+}
+
+#[derive(Debug, Clone)]
 pub struct StatDisplay {
     pub value: String,
     pub unit: Option<&'static str>,
     pub detail: String,
     pub progress: Option<f32>,
     pub is_high: bool,
+    pub breakdown: Vec<BreakdownItem>,
 }
 
 impl Default for StatDisplay {
@@ -117,6 +125,7 @@ impl Default for StatDisplay {
             detail: "Collecting...".into(),
             progress: None,
             is_high: false,
+            breakdown: Vec::new(),
         }
     }
 }
@@ -147,6 +156,8 @@ pub struct StatsCollector {
     components: Option<Components>,
     gpus: Option<Gpus>,
     last_sample: Instant,
+    last_proc_sample: Option<Instant>,
+    proc_baseline_ready: bool,
 }
 
 impl StatsCollector {
@@ -168,6 +179,8 @@ impl StatsCollector {
             components,
             gpus,
             last_sample: Instant::now(),
+            last_proc_sample: None,
+            proc_baseline_ready: false,
         }
     }
 
@@ -175,7 +188,12 @@ impl StatsCollector {
         read_battery().is_some()
     }
 
-    pub fn collect(&mut self, needed: &[StatKind]) -> StatsSnapshot {
+    /// Returns true if a process refresh just established its first baseline and needs a quick follow-up for CPU/IO deltas.
+    pub fn needs_proc_followup(&self) -> bool {
+        !self.proc_baseline_ready
+    }
+
+    pub fn collect(&mut self, needed: &[StatKind], breakdown_kind: Option<StatKind>) -> StatsSnapshot {
         let now = Instant::now();
         let elapsed_secs = now
             .duration_since(self.last_sample)
@@ -186,13 +204,29 @@ impl StatsCollector {
         self.system.refresh_cpu_usage();
         self.system.refresh_memory();
 
-        let need_proc = needed.contains(&StatKind::Processes);
-        if need_proc {
-            self.system.refresh_processes_specifics(
-                ProcessesToUpdate::All,
-                true,
-                ProcessRefreshKind::nothing(),
-            );
+        let need_proc_count = needed.contains(&StatKind::Processes);
+        let need_proc_breakdown = matches!(
+            breakdown_kind,
+            Some(StatKind::Cpu | StatKind::Memory | StatKind::DiskIo)
+        );
+        let mut proc_elapsed_secs = elapsed_secs;
+        if need_proc_count || need_proc_breakdown {
+            let mut prk = ProcessRefreshKind::nothing();
+            if need_proc_breakdown {
+                prk = prk.with_cpu().with_memory().with_disk_usage();
+            }
+            if let Some(prev) = self.last_proc_sample {
+                proc_elapsed_secs = now.duration_since(prev).as_secs_f64().max(0.05);
+                self.proc_baseline_ready = true;
+            } else {
+                self.proc_baseline_ready = false;
+            }
+            self.last_proc_sample = Some(now);
+            self.system
+                .refresh_processes_specifics(ProcessesToUpdate::All, true, prk);
+        } else {
+            self.last_proc_sample = None;
+            self.proc_baseline_ready = false;
         }
 
         let mut entries = HashMap::with_capacity(StatKind::ALL.len());
@@ -200,6 +234,11 @@ impl StatsCollector {
         // CPU usage & frequency.
         let cpu_pct = self.system.global_cpu_usage().clamp(0.0, 100.0);
         let cores = self.system.cpus().len();
+        let cpu_breakdown = if breakdown_kind == Some(StatKind::Cpu) {
+            build_cpu_breakdown(&self.system, cores)
+        } else {
+            Vec::new()
+        };
         entries.insert(
             StatKind::Cpu,
             StatDisplay {
@@ -208,6 +247,7 @@ impl StatsCollector {
                 detail: format!("{cores} logical cores"),
                 progress: Some((cpu_pct / 100.0).clamp(0.0, 1.0)),
                 is_high: cpu_pct >= 80.0,
+                breakdown: cpu_breakdown,
             },
         );
 
@@ -231,6 +271,7 @@ impl StatsCollector {
                     detail: format!("Avg clock {avg_mhz:.0} MHz"),
                     progress: None,
                     is_high: false,
+                    breakdown: Vec::new(),
                 },
             );
         } else {
@@ -242,6 +283,7 @@ impl StatsCollector {
                     detail: "Clock unavailable".into(),
                     progress: None,
                     is_high: false,
+                    breakdown: Vec::new(),
                 },
             );
         }
@@ -250,6 +292,11 @@ impl StatsCollector {
         let mem_total = self.system.total_memory();
         let mem_used = self.system.used_memory();
         let mem_pct = pct(mem_used, mem_total);
+        let mem_breakdown = if breakdown_kind == Some(StatKind::Memory) {
+            build_memory_breakdown(&self.system, mem_total)
+        } else {
+            Vec::new()
+        };
         entries.insert(
             StatKind::Memory,
             StatDisplay {
@@ -262,6 +309,7 @@ impl StatsCollector {
                 ),
                 progress: Some((mem_pct as f32 / 100.0).clamp(0.0, 1.0)),
                 is_high: mem_pct >= 85.0,
+                breakdown: mem_breakdown,
             },
         );
 
@@ -281,6 +329,7 @@ impl StatsCollector {
                     ),
                     progress: Some((swap_pct as f32 / 100.0).clamp(0.0, 1.0)),
                     is_high: swap_pct >= 75.0,
+                    breakdown: Vec::new(),
                 },
             );
         } else {
@@ -292,6 +341,7 @@ impl StatsCollector {
                     detail: "No swap configured".into(),
                     progress: Some(0.0),
                     is_high: false,
+                    breakdown: Vec::new(),
                 },
             );
         }
@@ -324,6 +374,7 @@ impl StatsCollector {
                 detail: format!("{iface_count} interface(s)"),
                 progress: Some((down_mb / 50.0).sqrt().clamp(0.0, 1.0) as f32),
                 is_high: down_mb >= 50.0,
+                breakdown: Vec::new(),
             },
         );
         entries.insert(
@@ -334,6 +385,7 @@ impl StatsCollector {
                 detail: format!("{iface_count} interface(s)"),
                 progress: Some((up_mb / 50.0).sqrt().clamp(0.0, 1.0) as f32),
                 is_high: up_mb >= 50.0,
+                breakdown: Vec::new(),
             },
         );
 
@@ -345,19 +397,43 @@ impl StatsCollector {
             let mut read_b = 0u64;
             let mut write_b = 0u64;
             let mut count = 0usize;
+            let mut drive_rows: Vec<(String, f64)> = Vec::new();
             for disk in disks.iter() {
-                if disk.total_space() == 0 {
+                let d_total = disk.total_space();
+                if d_total == 0 {
                     continue;
                 }
-                total = total.saturating_add(disk.total_space());
-                avail = avail.saturating_add(disk.available_space());
+                let d_avail = disk.available_space();
+                let d_used = d_total.saturating_sub(d_avail);
+                total = total.saturating_add(d_total);
+                avail = avail.saturating_add(d_avail);
                 let usage = disk.usage();
                 read_b = read_b.saturating_add(usage.read_bytes);
                 write_b = write_b.saturating_add(usage.written_bytes);
                 count += 1;
+                if breakdown_kind == Some(StatKind::Disk) {
+                    let mount = disk
+                        .mount_point()
+                        .to_string_lossy()
+                        .trim_end_matches(['\\', '/'])
+                        .to_string();
+                    let label = if mount.is_empty() {
+                        disk.name().to_string_lossy().to_string()
+                    } else {
+                        mount
+                    };
+                    drive_rows.push((label, d_used as f64));
+                }
             }
             let used = total.saturating_sub(avail);
             let disk_pct = pct(used, total);
+            let disk_breakdown = if breakdown_kind == Some(StatKind::Disk) {
+                top_n_with_other(drive_rows, 3, total as f64, |v| {
+                    format!("{:.0} GB", bytes_to_gb(v as u64))
+                })
+            } else {
+                Vec::new()
+            };
             entries.insert(
                 StatKind::Disk,
                 StatDisplay {
@@ -370,11 +446,17 @@ impl StatsCollector {
                     ),
                     progress: Some((disk_pct as f32 / 100.0).clamp(0.0, 1.0)),
                     is_high: disk_pct >= 90.0,
+                    breakdown: disk_breakdown,
                 },
             );
             let read_mb = calc_rate_mb(read_b, elapsed_secs);
             let write_mb = calc_rate_mb(write_b, elapsed_secs);
             let total_io = read_mb + write_mb;
+            let io_breakdown = if breakdown_kind == Some(StatKind::DiskIo) {
+                build_disk_io_breakdown(&self.system, proc_elapsed_secs)
+            } else {
+                Vec::new()
+            };
             entries.insert(
                 StatKind::DiskIo,
                 StatDisplay {
@@ -383,6 +465,7 @@ impl StatsCollector {
                     detail: format!("R {read_mb:.2} / W {write_mb:.2} MB/s"),
                     progress: Some((total_io / 250.0).sqrt().clamp(0.0, 1.0) as f32),
                     is_high: total_io >= 250.0,
+                    breakdown: io_breakdown,
                 },
             );
         }
@@ -412,6 +495,7 @@ impl StatsCollector {
                     detail: model,
                     progress: Some((u / 100.0).clamp(0.0, 1.0)),
                     is_high: u >= 85.0,
+                    breakdown: Vec::new(),
                 },
                 Some((_, model)) => StatDisplay {
                     value: "N/A".into(),
@@ -419,6 +503,7 @@ impl StatsCollector {
                     detail: format!("{model} (usage unavailable)"),
                     progress: None,
                     is_high: false,
+                    breakdown: Vec::new(),
                 },
                 None => StatDisplay {
                     value: "N/A".into(),
@@ -426,6 +511,7 @@ impl StatsCollector {
                     detail: "No GPU sensor".into(),
                     progress: None,
                     is_high: false,
+                    breakdown: Vec::new(),
                 },
             }
         } else {
@@ -435,6 +521,7 @@ impl StatsCollector {
                 detail: "GPU unavailable".into(),
                 progress: None,
                 is_high: false,
+                breakdown: Vec::new(),
             }
         };
         entries.insert(StatKind::Gpu, gpu_entry);
@@ -468,6 +555,7 @@ impl StatsCollector {
                     detail: label,
                     progress: Some((t / 100.0).clamp(0.0, 1.0)),
                     is_high: t >= 80.0,
+                    breakdown: Vec::new(),
                 },
                 None => StatDisplay {
                     value: "N/A".into(),
@@ -475,6 +563,7 @@ impl StatsCollector {
                     detail: "No thermal sensor".into(),
                     progress: None,
                     is_high: false,
+                    breakdown: Vec::new(),
                 },
             }
         } else {
@@ -484,6 +573,7 @@ impl StatsCollector {
                 detail: "Sensor unavailable".into(),
                 progress: None,
                 is_high: false,
+                breakdown: Vec::new(),
             }
         };
         entries.insert(StatKind::Temp, temp_entry);
@@ -500,6 +590,7 @@ impl StatsCollector {
                 },
                 progress: Some((bat.percent as f32 / 100.0).clamp(0.0, 1.0)),
                 is_high: !bat.charging && bat.percent <= 20,
+                breakdown: Vec::new(),
             },
             None => StatDisplay {
                 value: "AC".into(),
@@ -507,12 +598,13 @@ impl StatsCollector {
                 detail: "No battery detected".into(),
                 progress: None,
                 is_high: false,
+                breakdown: Vec::new(),
             },
         };
         entries.insert(StatKind::Battery, bat_entry);
 
         // Processes.
-        let proc_entry = if need_proc {
+        let proc_entry = if need_proc_count || need_proc_breakdown {
             let count = self.system.processes().len();
             StatDisplay {
                 value: count.to_string(),
@@ -520,6 +612,7 @@ impl StatsCollector {
                 detail: "Active processes".into(),
                 progress: None,
                 is_high: false,
+                breakdown: Vec::new(),
             }
         } else {
             StatDisplay {
@@ -528,6 +621,7 @@ impl StatsCollector {
                 detail: "Enable to sample".into(),
                 progress: None,
                 is_high: false,
+                breakdown: Vec::new(),
             }
         };
         entries.insert(StatKind::Processes, proc_entry);
@@ -542,10 +636,137 @@ impl StatsCollector {
                 detail: format!("{}m total", uptime_secs / 60),
                 progress: None,
                 is_high: false,
+                breakdown: Vec::new(),
             },
         );
 
         StatsSnapshot { entries }
+    }
+}
+
+fn normalize_app_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(stem) = trimmed.strip_suffix(".exe") {
+        stem.to_string()
+    } else if let Some(stem) = trimmed.strip_suffix(".EXE") {
+        stem.to_string()
+    } else if trimmed.len() > 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".exe") {
+        trimmed[..trimmed.len() - 4].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_idle_process(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "system idle process" || lower == "idle"
+}
+
+fn build_cpu_breakdown(system: &System, cores: usize) -> Vec<BreakdownItem> {
+    let core_div = cores.max(1) as f64;
+    let mut by_app: HashMap<String, f64> = HashMap::new();
+    for proc in system.processes().values() {
+        let name = normalize_app_name(&proc.name().to_string_lossy());
+        if name.is_empty() || is_idle_process(&name) {
+            continue;
+        }
+        let pct = (proc.cpu_usage() as f64) / core_div;
+        if pct > 0.0 {
+            *by_app.entry(name).or_insert(0.0) += pct;
+        }
+    }
+    let rows: Vec<(String, f64)> = by_app.into_iter().collect();
+    let total: f64 = rows.iter().map(|(_, v)| *v).sum::<f64>().max(1.0);
+    top_n_with_other(rows, 3, total, |v| {
+        if v >= 10.0 {
+            format!("{v:.0}%")
+        } else {
+            format!("{v:.1}%")
+        }
+    })
+}
+
+fn build_memory_breakdown(system: &System, mem_total: u64) -> Vec<BreakdownItem> {
+    let mut by_app: HashMap<String, f64> = HashMap::new();
+    for proc in system.processes().values() {
+        let name = normalize_app_name(&proc.name().to_string_lossy());
+        if name.is_empty() || is_idle_process(&name) {
+            continue;
+        }
+        let bytes = proc.memory() as f64;
+        if bytes > 0.0 {
+            *by_app.entry(name).or_insert(0.0) += bytes;
+        }
+    }
+    let rows: Vec<(String, f64)> = by_app.into_iter().collect();
+    let total: f64 = (mem_total as f64)
+        .max(rows.iter().map(|(_, v)| *v).sum::<f64>())
+        .max(1.0);
+    top_n_with_other(rows, 3, total, |v| format_bytes_compact(v as u64))
+}
+
+fn build_disk_io_breakdown(system: &System, elapsed_secs: f64) -> Vec<BreakdownItem> {
+    let mut by_app: HashMap<String, f64> = HashMap::new();
+    for proc in system.processes().values() {
+        let name = normalize_app_name(&proc.name().to_string_lossy());
+        if name.is_empty() || is_idle_process(&name) {
+            continue;
+        }
+        let usage = proc.disk_usage();
+        let bytes = usage.read_bytes.saturating_add(usage.written_bytes);
+        if bytes > 0 {
+            let mb_s = calc_rate_mb(bytes, elapsed_secs);
+            *by_app.entry(name).or_insert(0.0) += mb_s;
+        }
+    }
+    let rows: Vec<(String, f64)> = by_app.into_iter().collect();
+    let total: f64 = rows.iter().map(|(_, v)| *v).sum::<f64>().max(0.01);
+    top_n_with_other(rows, 3, total, |v| format!("{} MB/s", format_mb_speed(v)))
+}
+
+pub fn top_n_with_other<F>(
+    mut rows: Vec<(String, f64)>,
+    n: usize,
+    scale_total: f64,
+    fmt: F,
+) -> Vec<BreakdownItem>
+where
+    F: Fn(f64) -> String,
+{
+    rows.retain(|(_, v)| *v > 0.0);
+    rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let denom = scale_total.max(rows.first().map(|(_, v)| *v).unwrap_or(1.0)).max(1e-6);
+
+    let mut items = Vec::with_capacity(n + 1);
+    for (name, val) in rows.iter().take(n) {
+        items.push(BreakdownItem {
+            name: name.clone(),
+            value: fmt(*val),
+            fraction: (*val / denom).clamp(0.0, 1.0) as f32,
+        });
+    }
+    if rows.len() > n {
+        let other_sum: f64 = rows.iter().skip(n).map(|(_, v)| *v).sum();
+        if other_sum > 0.0 {
+            items.push(BreakdownItem {
+                name: "Other".into(),
+                value: fmt(other_sum),
+                fraction: (other_sum / denom).clamp(0.0, 1.0) as f32,
+            });
+        }
+    }
+    items
+}
+
+pub fn format_bytes_compact(bytes: u64) -> String {
+    let gb = bytes as f64 / 1_073_741_824.0;
+    if gb >= 10.0 {
+        format!("{gb:.0} GB")
+    } else if gb >= 1.0 {
+        format!("{gb:.1} GB")
+    } else {
+        let mb = bytes as f64 / 1_048_576.0;
+        format!("{mb:.0} MB")
     }
 }
 
@@ -671,5 +892,29 @@ mod tests {
         assert_eq!(format_uptime(45 * 60), "45m");
         assert_eq!(format_uptime(3 * 3600 + 12 * 60), "3h12m");
         assert_eq!(format_uptime(2 * 86400 + 5 * 3600), "2d5h");
+    }
+
+    #[test]
+    fn top_n_with_other_aggregates_remaining_rows() {
+        let rows = vec![
+            ("chrome".into(), 20.0),
+            ("code".into(), 10.0),
+            ("discord".into(), 5.0),
+            ("explorer".into(), 3.0),
+            ("node".into(), 2.0),
+        ];
+        let items = top_n_with_other(rows, 3, 40.0, |v| format!("{v:.0}%"));
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].name, "chrome");
+        assert_eq!(items[0].value, "20%");
+        assert_eq!(items[3].name, "Other");
+        assert_eq!(items[3].value, "5%");
+    }
+
+    #[test]
+    fn normalizes_windows_exe_names() {
+        assert_eq!(normalize_app_name("chrome.exe"), "chrome");
+        assert_eq!(normalize_app_name("Code.EXE"), "Code");
+        assert_eq!(normalize_app_name("System"), "System");
     }
 }
